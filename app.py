@@ -14,7 +14,7 @@ HK_TZ = ZoneInfo("Asia/Hong_Kong")
 BATCH_SIZE = 80
 AUTO_ADJUST = True  # 明確鎖定價格調整方式（True = 經派息及拆股調整）
 POOL_LAST_UPDATED = "2026-11-26"
-CACHE_VERSION = "v5"  # 每次更改輸出欄位或邏輯時更新，強制 Streamlit 自動刷新快取
+CACHE_VERSION = "v6"  # 每次更改輸出欄位或邏輯時更新，強制 Streamlit 自動刷新快取
 
 # 大市 7 分股紅綠燈閾值（基於 10 年回測黃金區間）
 MARKET_LIGHT_MIN_PCT = 6.0
@@ -249,7 +249,7 @@ def run_daily_scan(
         try:
             raw = yf.download(
                 batch,
-                period="18mo",
+                period="2y",
                 interval="1d",
                 group_by="ticker",
                 auto_adjust=AUTO_ADJUST,
@@ -423,13 +423,14 @@ pool_all_7pt_df = pool_all_7pt_df.sort_values(
     ascending=[True, True],
 ).drop(columns=["_sort_priority"])
 
-# 賣出訊號：今日剛由 6 分或以上連續兩日跌穿 6 分（Top N 及 全底池）
-below_6_top_df = top_df[top_df["_is_just_below_6_2d"]].sort_values(
-    by=["最新評分", "成交額排名"], ascending=[True, True]
-)
-below_6_pool_df = full_df[full_df["_is_just_below_6_2d"]].sort_values(
-    by=["最新評分", "成交額排名"], ascending=[True, True]
-)
+# 賣出訊號：今日剛連跌 2 日低於 6 分，且該段趨勢曾實際觸發買入訊號（有當時買入價）
+below_6_top_df = top_df[
+    top_df["_is_just_below_6_2d"] & top_df["買入價(訊號次日開市)"].notna()
+].sort_values(by=["最新評分", "成交額排名"], ascending=[True, True])
+
+below_6_pool_df = full_df[
+    full_df["_is_just_below_6_2d"] & full_df["買入價(訊號次日開市)"].notna()
+].sort_values(by=["最新評分", "成交額排名"], ascending=[True, True])
 
 m1, m2, m3, m4, m5 = st.columns(5)
 m1.metric(f"Top {len(top_df)} 有效 7 分股", len(all_7pt_df))
@@ -512,8 +513,8 @@ with tab3:
 with tab4:
     st.subheader(f"賣出訊號（今日剛連跌 2 日低於 6 分）：Top {len(top_df)} 有 {len(below_6_top_df)} 隻 ｜ 全底池共 {len(below_6_pool_df)} 隻")
     st.caption(
-        "賣出條件：前日評分 ≥ 6.0，且昨日及最新交易日剛連續兩日 < 6.0。表格顯示該段趨勢中首次符合買入條件之次日開市價（當時買入價），"
-        "並以最新收市價作參考賣出價計算升跌幅（若該股期間從未觸發買入訊號則買入價留空）。"
+        "賣出條件：前日評分 ≥ 6.0，且昨日及最新交易日剛連續兩日 < 6.0，並已過濾只顯示該段趨勢中曾實際觸發買入條件之股票。"
+        "表格以當時訊號次日開市價作「當時買入價」，並以最新收市價作參考賣出價計算升跌幅。"
     )
     sub_b6_top, sub_b6_pool = st.tabs([
         f"Top {len(top_df)} ({len(below_6_top_df)})",
@@ -558,13 +559,13 @@ with st.expander(f"📋 本次掃描被排除 / 下載失敗股票清單（{len(
 with st.expander("ℹ️ 策略規則、計算方式與風險提示"):
     st.markdown(
         f"""
-        * **策略定位**：本工具為簡化版 Stage 2 均線趨勢篩選器，僅作建立觀察名單之第一步，不包含相對強度（RS）排名、VCP 波幅收縮、放量突破、個股基本面或行業集中度控制，亦不構成投資建議。
-        * **大市 7 分股紅綠燈**：以全底池所有有效股票中「最新交易日滿 7 分」之佔比作市場寬度開關（紅燈 `< {MARKET_LIGHT_MIN_PCT:.0f}%` 冰河期停手；綠燈 `{MARKET_LIGHT_MIN_PCT:.0f}% ~ {MARKET_LIGHT_MAX_PCT:.0f}%` 正常開倉；黃燈 `> {MARKET_LIGHT_MAX_PCT:.0f}%` 過熱警戒）。
-        * **買入條件**：連續兩日滿 7 分且「高於 50 天線 ≤ {max_diff_50d_pct}%」會標記為「✅ 符合買入條件」；超出乖離上限之強勢股會標記為「🚀 強勢（乖離過高）」。
-        * **買入價計法**：自對上一次觸發賣出訊號（連續兩日 < 6 分）之後，抓取首次符合買入條件之訊號日，並以**下一個交易日之開市價**作為參考買入價（若今日才首次出現訊號則暫時留空）。
-        * **賣出條件**：評分由 ≥ 6.0 轉弱至**連續兩日低於 6.0** 即觸發離場訊號（見 Tab 4），並以最新收市價作參考賣出價計算與當時買入價之升跌幅。
-        * **股票池與成交額估算**：動態篩選僅從固定 {len(HK_POOL_EXPANDED)} 隻參考名單中挑選近 30 個有效數據日估算成交額最高之 Top {int(top_n)}，並非自動掃描全部港股或實時核對港交所最新港股通合資格名單。成交額以每日「收市價 × 成交股數」估算（先以未四捨五入原始數值排名，顯示時再取至 0.01 億），並非官方逐筆成交金額加總。
-        * **技術指標計法**：52 周高低位以最近 248 個有效數據日之「收市價」近似計算（非盤中最高／最低價）；200 天線趨勢比較最新值是否高於 22 個有效數據日前之水平。
-        * **數據來源與日期**：數據來自 Yahoo Finance（已鎖定 `auto_adjust={AUTO_ADJUST}`）。每行已獨立顯示「個股最後數據日期」，「連續 7 分有效日數」按可用有效數據列計算並受 18 個月下載長度限制。
+- **策略定位**：本工具為簡化版 Stage 2 均線趨勢篩選器，僅作建立觀察名單之第一步，不包含相對強度（RS）排名、VCP 波幅收縮、放量突破、個股基本面或行業集中度控制，亦不構成投資建議。
+- **大市 7 分股紅綠燈**：以全底池所有有效股票中「最新交易日滿 7 分」之佔比作市場寬度開關（紅燈 `< {MARKET_LIGHT_MIN_PCT:.0f}%` 冰河期停手；綠燈 `{MARKET_LIGHT_MIN_PCT:.0f}% ~ {MARKET_LIGHT_MAX_PCT:.0f}%` 正常開倉；黃燈 `> {MARKET_LIGHT_MAX_PCT:.0f}%` 過熱警戒）。
+- **買入條件**：連續兩日滿 7 分且「高於 50 天線 ≤ {max_diff_50d_pct}%」會標記為「✅ 符合買入條件」；超出乖離上限之強勢股會標記為「🚀 強勢（乖離過高）」。
+- **買入價計法**：自對上一次觸發賣出訊號（連續兩日 < 6 分）之後，抓取首次符合買入條件之訊號日，並以**下一個交易日之開市價**作為參考買入價（若今日才首次出現訊號則暫時留空）。
+- **賣出條件**：評分由 ≥ 6.0 轉弱至**連續兩日低於 6.0** 即觸發離場訊號（見 Tab 4，僅列出該段趨勢中曾實際觸發買入條件之股票），並以最新收市價作參考賣出價計算與當時買入價之升跌幅。
+- **股票池與成交額估算**：動態篩選僅從固定 {len(HK_POOL_EXPANDED)} 隻參考名單中挑選近 30 個有效數據日估算成交額最高之 Top {int(top_n)}，並非自動掃描全部港股或實時核對港交所最新港股通合資格名單。成交額以每日「收市價 × 成交股數」估算（先以未四捨五入原始數值排名，顯示時再取至 0.01 億），並非官方逐筆成交金額加總。
+- **技術指標計法**：52 周高低位以最近 248 個有效數據日之「收市價」近似計算（非盤中最高／最低價）；200 天線趨勢比較最新值是否高於 22 個有效數據日前之水平。
+- **數據來源與日期**：數據來自 Yahoo Finance（已鎖定 `auto_adjust={AUTO_ADJUST}`）。每行已獨立顯示「個股最後數據日期」，「連續 7 分有效日數」按可用有效數據列計算並受 2 年下載長度限制。
         """
     )

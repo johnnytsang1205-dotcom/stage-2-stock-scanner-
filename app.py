@@ -1,0 +1,552 @@
+import datetime
+import time
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+import streamlit as st
+import yfinance as yf
+
+st.set_page_config(page_title="港股精選 Top 100・7 分 Stage 2 選股器", layout="wide")
+
+# ================= 固定參數與底池 =================
+HK_TZ = ZoneInfo("Asia/Hong_Kong")
+BATCH_SIZE = 80
+AUTO_ADJUST = True  # 明確鎖定價格調整方式（True = 經派息及拆股調整）
+POOL_LAST_UPDATED = "2026-11-26"
+CACHE_VERSION = "v4"  # 每次更改輸出欄位或邏輯時更新，強制 Streamlit 自動刷新快取
+
+# 大市 7 分股紅綠燈閾值（基於 10 年回測黃金區間）
+MARKET_LIGHT_MIN_PCT = 6.0
+MARKET_LIGHT_MAX_PCT = 40.0
+
+# 固定參考股票名單（359 隻，動態篩選近 30 日估算成交額前 Top N）
+HK_POOL_EXPANDED = list(dict.fromkeys([
+    # 核心一線主力
+    "0700.HK","9988.HK","3690.HK","1810.HK","0388.HK","1299.HK","0005.HK","0941.HK","9618.HK","2318.HK",
+    "0939.HK","1398.HK","3988.HK","0883.HK","0857.HK","0386.HK","9888.HK","9999.HK","1024.HK","2015.HK",
+    "9868.HK","1211.HK","0175.HK","2269.HK","0981.HK","0992.HK","2382.HK","0285.HK","6690.HK","2331.HK",
+    "2020.HK","1929.HK","0027.HK","1928.HK","0001.HK","0002.HK","0003.HK","0016.HK","0066.HK","0101.HK",
+    "0267.HK","0288.HK","0291.HK","0669.HK","0688.HK","0762.HK","0823.HK","0960.HK","0968.HK","1038.HK",
+    "1093.HK","1109.HK","1113.HK","1177.HK","1997.HK","2313.HK","2319.HK","2628.HK","3968.HK","9961.HK",
+    "9992.HK","9633.HK","6862.HK","2899.HK","1818.HK","3993.HK","1919.HK","1801.HK","6160.HK","1347.HK",
+    "0268.HK","0772.HK","2018.HK","0012.HK","0017.HK","0019.HK","0020.HK","0135.HK","0168.HK","0177.HK",
+    "0241.HK","0270.HK","0293.HK","0316.HK","0322.HK","0358.HK","0384.HK","0390.HK","0425.HK","0522.HK",
+    "0683.HK","0728.HK","0780.HK","0788.HK","0836.HK","0868.HK","0902.HK","0914.HK","0916.HK","0966.HK",
+    "0991.HK","1044.HK","1088.HK","1193.HK","1209.HK","1288.HK","1336.HK","1378.HK","1658.HK","1766.HK",
+    "1800.HK","1876.HK","1913.HK","2328.HK","2333.HK","2359.HK","2388.HK","2601.HK","2688.HK","3328.HK",
+    # 擴充中大型港股通活躍股 (資源、生科、消費、工業、金融、科技)
+    "0004.HK","0006.HK","0008.HK","0011.HK","0014.HK","0023.HK","0038.HK","0069.HK","0081.HK","0083.HK",
+    "0119.HK","0123.HK","0142.HK","0144.HK","0148.HK","0151.HK","0152.HK","0179.HK","0189.HK","0200.HK",
+    "0220.HK","0257.HK","0272.HK","0286.HK","0297.HK","0303.HK","0308.HK","0317.HK","0323.HK","0338.HK",
+    "0347.HK","0354.HK","0363.HK","0371.HK","0382.HK","0392.HK","0412.HK","0460.HK","0489.HK","0525.HK",
+    "0546.HK","0548.HK","0551.HK","0552.HK","0570.HK","0576.HK","0586.HK","0590.HK","0598.HK","0604.HK",
+    "0631.HK","0636.HK","0639.HK","0656.HK","0667.HK","0670.HK","0696.HK","0697.HK","0709.HK","0753.HK",
+    "0763.HK","0777.HK","0787.HK","0817.HK","0819.HK","0853.HK","0855.HK","0856.HK","0867.HK","0880.HK",
+    "0881.HK","0884.HK","0909.HK","0921.HK","0934.HK","0956.HK","0986.HK","0998.HK","1055.HK","1066.HK",
+    "1070.HK","1071.HK","1072.HK","1099.HK","1112.HK","1114.HK","1128.HK","1133.HK","1138.HK","1157.HK",
+    "1171.HK","1186.HK","1199.HK","1208.HK","1238.HK","1258.HK","1268.HK","1308.HK","1310.HK","1313.HK",
+    "1316.HK","1339.HK","1357.HK","1359.HK","1368.HK","1385.HK","1415.HK","1448.HK","1478.HK","1513.HK",
+    "1516.HK","1530.HK","1548.HK","1579.HK","1610.HK","1618.HK","1668.HK","1681.HK","1772.HK","1776.HK",
+    "1787.HK","1797.HK","1798.HK","1816.HK","1821.HK","1833.HK","1877.HK","1880.HK","1882.HK","1888.HK",
+    "1896.HK","1898.HK","1907.HK","1908.HK","1910.HK","1951.HK","1952.HK","1958.HK","1963.HK","1972.HK",
+    "1999.HK","2005.HK","2009.HK","2038.HK","2057.HK","2096.HK","2126.HK","2155.HK","2158.HK","2162.HK",
+    "2186.HK","2196.HK","2202.HK","2208.HK","2238.HK","2252.HK","2255.HK","2268.HK","2282.HK","2285.HK",
+    "2314.HK","2338.HK","2343.HK","2357.HK","2367.HK","2380.HK","2386.HK","2400.HK","2418.HK","2423.HK",
+    "2588.HK","2600.HK","2602.HK","2607.HK","2611.HK","2618.HK","2666.HK","2727.HK","2869.HK","2877.HK",
+    "2883.HK","2888.HK","3311.HK","3320.HK","3323.HK","3331.HK","3347.HK","3360.HK","3606.HK","3618.HK",
+    "3668.HK","3692.HK","3759.HK","3800.HK","3808.HK","3868.HK","3888.HK","3898.HK","3900.HK","3908.HK",
+    "3918.HK","3933.HK","3958.HK","3969.HK","3983.HK","6030.HK","6060.HK","6066.HK","6078.HK","6098.HK",
+    "6110.HK","6185.HK","6186.HK","6618.HK","6660.HK","6682.HK","6699.HK","6808.HK","6818.HK","6823.HK",
+    "6837.HK","6855.HK","6865.HK","6881.HK","6886.HK","9626.HK","9668.HK","9690.HK","9696.HK","9698.HK",
+    "9863.HK","9866.HK","9896.HK","9901.HK","9922.HK","9926.HK","9959.HK","9969.HK","9987.HK"
+]))
+
+
+# ================= 輔助函數 =================
+def is_hk_market_open(now_hk: datetime.datetime | None = None) -> bool:
+    """判斷現時是否處於港股交易時段（週一至五 09:30 - 16:10 HKT）"""
+    now_hk = now_hk or datetime.datetime.now(HK_TZ)
+    if now_hk.weekday() >= 5:
+        return False
+    t = now_hk.time()
+    return datetime.time(9, 30) <= t <= datetime.time(16, 10)
+
+
+def extract_ticker_df(raw: pd.DataFrame, ticker: str, batch_len: int) -> pd.DataFrame:
+    """安全抽取單隻股票 DataFrame"""
+    if raw is None or raw.empty:
+        return pd.DataFrame()
+    if isinstance(raw.columns, pd.MultiIndex):
+        if ticker in raw.columns.get_level_values(0):
+            df = raw[ticker].copy()
+        elif ticker in raw.columns.get_level_values(-1):
+            df = raw.xs(ticker, axis=1, level=-1).copy()
+        else:
+            return pd.DataFrame()
+    else:
+        df = raw.copy() if batch_len == 1 else pd.DataFrame()
+
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    return df
+
+
+def calc_stock_metrics(
+    df_d: pd.DataFrame,
+    ticker: str,
+    today_date: datetime.date,
+    market_open: bool,
+    exclude_intraday: bool,
+    max_diff_50d: float,
+):
+    required_cols = {"Open", "Close", "Volume"}
+    if df_d.empty or not required_cols.issubset(df_d.columns):
+        return None, "下載失敗或缺少必要欄位"
+
+    df = df_d[["Open", "Close", "Volume"]].dropna().copy()
+    if df.empty:
+        return None, "無有效交易數據"
+
+    # 盤中防護：若設定排除未完成日線，移除當日未收市 K 線
+    if market_open and exclude_intraday:
+        last_bar_date = pd.to_datetime(df.index[-1]).date()
+        if last_bar_date == today_date:
+            df = df.iloc[:-1]
+
+    if len(df) < 255:
+        return None, f"有效歷史數據不足（僅 {len(df)} 日，需至少 255 日）"
+
+    c = df["Close"]
+    ma50 = c.rolling(50).mean()
+    ma150 = c.rolling(150).mean()
+    ma200 = c.rolling(200).mean()
+    ma200_prev = ma200.shift(22)
+    min_52w = c.rolling(248).min()
+    max_52w = c.rolling(248).max()
+
+    score = pd.Series(
+        np.where(c > ma150, 0.5, 0) +
+        np.where(c > ma200, 0.5, 0) +
+        np.where(ma150 > ma200, 1.0, 0) +
+        np.where((ma200 - ma200_prev) > 0, 1.0, 0) +
+        np.where(ma50 > ma150, 0.5, 0) +
+        np.where(ma50 > ma200, 0.5, 0) +
+        np.where(c > ma50, 1.0, 0) +
+        np.where((c / min_52w) > 1.3, 1.0, 0) +
+        np.where((c / max_52w) > 0.75, 1.0, 0),
+        index=df.index,
+    )
+
+    diff_50d_series = (c - ma50) / ma50
+
+    # 買入訊號：連續兩日滿 7 分 + 符合防高追條件（高於 50 天線 <= 上限）
+    buy_series = (
+        (score == 7.0)
+        & (score.shift(1) == 7.0)
+        & (diff_50d_series <= max_diff_50d)
+    )
+
+    # 賣出訊號：連續兩日評分低於 6 分
+    exit_series = (score < 6.0) & (score.shift(1) < 6.0)
+
+    avg_turnover_raw = float((df["Close"] * df["Volume"]).tail(30).mean())
+
+    latest_c = float(c.iloc[-1])
+    diff_50d = float(diff_50d_series.iloc[-1])
+
+    score_today = float(score.iloc[-1])
+    score_yest = float(score.iloc[-2])
+    score_prev2 = float(score.iloc[-3])
+    is_buy_today = bool(buy_series.iloc[-1])
+    is_buy_yest = bool(buy_series.iloc[-2])
+
+    # 計算連續滿 7 分有效數據日數
+    streak = 0
+    for s in reversed(score.values):
+        if s == 7.0:
+            streak += 1
+        else:
+            break
+
+    # 計算參考買入價：自對上一次賣出訊號（連 2 日 < 6 分）之後，
+    # 首次符合 buy_series（連 2 日 7 分 + 防高追）嘅日期，取其下一日開市價
+    entry_price = np.nan
+    entry_diff_pct = np.nan
+    if not bool(exit_series.iloc[-1]):
+        exit_positions = np.flatnonzero(exit_series.values)
+        search_start = int(exit_positions[-1]) + 1 if len(exit_positions) > 0 else 0
+        buy_positions = np.flatnonzero(buy_series.iloc[search_start:].values)
+        if len(buy_positions) > 0:
+            first_sig_idx = search_start + int(buy_positions[0])
+            # 確保「之後一日」已經存在（若今日先首次符合，聽日未開市則留空）
+            if first_sig_idx + 1 < len(df):
+                entry_price = float(df["Open"].iloc[first_sig_idx + 1])
+                if entry_price > 0:
+                    entry_diff_pct = ((latest_c - entry_price) / entry_price) * 100.0
+
+    # 判斷「狀態」與「買入備注」
+    if score_today == 7.0:
+        if is_buy_today:
+            status = "持續符合" if is_buy_yest else "今日首次符合"
+            buy_note = "✅ 符合買入條件"
+        elif score_yest < 7.0:
+            # 第 1 日滿 7 分
+            status = "觀察名單"
+            buy_note = "👀 觀察（乖離過高）" if diff_50d > max_diff_50d else "👀 觀察（價位合適）"
+        else:
+            # 連續 >= 2 日滿 7 分，但超出 50 天線乖離上限
+            status = "強勢股（偏離買點）"
+            buy_note = "🚀 強勢（乖離過高）"
+    else:
+        status = "未符合"
+        buy_note = "—"
+
+    return {
+        "代號": ticker,
+        "狀態": status,
+        "買入備注": buy_note,
+        "前日評分": round(score_prev2, 1),
+        "昨日評分": round(score_yest, 1),
+        "最新評分": round(score_today, 1),
+        "收市價": round(latest_c, 2),
+        "買入價(訊號次日開市)": round(entry_price, 2) if pd.notna(entry_price) else np.nan,
+        "現價較買入價 (%)": round(entry_diff_pct, 2) if pd.notna(entry_diff_pct) else np.nan,
+        "連續7分有效日數": streak,
+        "高於50天線 (%)": round(diff_50d * 100, 2),
+        "30日估算均成交(億)": round(avg_turnover_raw / 1e8, 2),
+        "個股最後數據日期": pd.to_datetime(df.index[-1]).strftime("%Y-%m-%d"),
+        "_avg_turnover_raw": avg_turnover_raw,
+        "_is_7pt": bool(score_today == 7.0),
+        # 賣出訊號：前日 >= 6 分，昨日及今日剛連續兩日 < 6 分
+        "_is_just_below_6_2d": bool(score_prev2 >= 6.0 and score_yest < 6.0 and score_today < 6.0),
+    }, None
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def run_daily_scan(
+    top_n: int,
+    max_diff_50d: float,
+    exclude_intraday: bool,
+    cache_version: str = CACHE_VERSION,
+):
+    now_hk = datetime.datetime.now(HK_TZ)
+    read_time_str = now_hk.strftime("%Y-%m-%d %H:%M:%S")
+    today_date = now_hk.date()
+    market_open = is_hk_market_open(now_hk)
+
+    results = []
+    skipped = []
+    total = len(HK_POOL_EXPANDED)
+    progress_bar = st.progress(0, text=f"準備分批下載 {total} 隻參考名單股票數據...")
+
+    for i in range(0, total, BATCH_SIZE):
+        batch = HK_POOL_EXPANDED[i:i + BATCH_SIZE]
+        done = min(i + BATCH_SIZE, total)
+        progress_bar.progress(done / total, text=f"正在下載及計算進度：{done} / {total} 隻...")
+
+        try:
+            raw = yf.download(
+                batch,
+                period="18mo",
+                interval="1d",
+                group_by="ticker",
+                auto_adjust=AUTO_ADJUST,
+                threads=True,
+                progress=False,
+            )
+            for tk in batch:
+                try:
+                    df_tk = extract_ticker_df(raw, tk, len(batch))
+                    res, err_reason = calc_stock_metrics(
+                        df_tk,
+                        tk,
+                        today_date=today_date,
+                        market_open=market_open,
+                        exclude_intraday=exclude_intraday,
+                        max_diff_50d=max_diff_50d,
+                    )
+                    if res:
+                        results.append(res)
+                    else:
+                        skipped.append({"代號": tk, "原因": err_reason})
+                except Exception as e:
+                    skipped.append({"代號": tk, "原因": f"處理異常：{e}"})
+        except Exception as e:
+            for tk in batch:
+                skipped.append({"代號": tk, "原因": f"批次下載失敗：{e}"})
+
+        if done < total:
+            time.sleep(1.5)  # 避免觸發 Yahoo Finance 限流
+
+    progress_bar.empty()
+
+    res_df = pd.DataFrame(results)
+    is_intraday_warning = market_open and (not exclude_intraday)
+
+    if res_df.empty:
+        return res_df, res_df, 0, 0, 0.0, skipped, is_intraday_warning, read_time_str
+
+    # 依原始估算成交額排序並標註全底池成交額排名
+    res_df = res_df.sort_values("_avg_turnover_raw", ascending=False).reset_index(drop=True)
+    res_df["成交額排名"] = res_df.index + 1
+
+    valid_count = len(res_df)
+    pool_7pt_count = int(res_df["_is_7pt"].sum())
+    pool_7pt_pct = round((pool_7pt_count / valid_count) * 100.0, 1) if valid_count > 0 else 0.0
+
+    top_df = res_df.head(top_n).copy()
+    return top_df, res_df, valid_count, pool_7pt_count, pool_7pt_pct, skipped, is_intraday_warning, read_time_str
+
+
+# ================= 側邊欄設定 =================
+with st.sidebar:
+    st.header("⚙️ 篩選與數據設定")
+    exclude_intraday = st.checkbox(
+        "盤中自動排除未收市日線（建議開啟）",
+        value=True,
+        help="交易時段內移除當日未完成 K 線，確保以已完成收市價計算訊號。",
+    )
+    top_n = st.number_input("動態篩選成交額 Top N", min_value=20, max_value=200, value=100, step=10)
+    max_diff_50d_pct = st.slider(
+        "買入防高追條件：高於 50 天線上限 (%)",
+        min_value=5,
+        max_value=30,
+        value=15,
+        step=1,
+        help="超出此上限仍會顯示於 7 分強勢股名單，但會標註為「乖離過高」。",
+    )
+
+    if st.button("🔄 清除快取並重新掃描", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
+
+
+# ================= 主網頁介面 =================
+st.title("🇭🇰 港股精選 Top 100・7 分 Stage 2 每日選股器")
+st.caption(
+    f"底池：固定 {len(HK_POOL_EXPANDED)} 隻參考名單（更新於 {POOL_LAST_UPDATED}）動態篩近 30 日估算成交前 {int(top_n)} 名 ｜ "
+    f"買入條件：連續兩日滿 7 分 + 高於 50 天線 ≤ {max_diff_50d_pct}% ｜ "
+    f"賣出條件：連續兩日評分低於 6 分"
+)
+
+(
+    top_df,
+    full_df,
+    valid_count,
+    pool_7pt_count,
+    pool_7pt_pct,
+    skipped_records,
+    is_intraday_warning,
+    read_time_str,
+) = run_daily_scan(
+    top_n=int(top_n),
+    max_diff_50d=max_diff_50d_pct / 100.0,
+    exclude_intraday=exclude_intraday,
+    cache_version=CACHE_VERSION,
+)
+
+if top_df.empty:
+    st.error("暫時無法獲取數據（可能觸發 Yahoo 暫時限流），請稍等 1 分鐘後再按側邊欄重新掃描。")
+    st.stop()
+
+if is_intraday_warning:
+    st.warning("⚠️ 現為港股盤中未收市數據，價格、估算成交額排名及篩選訊號可能隨時改變。")
+
+mode_date = top_df["個股最後數據日期"].mode()[0]
+st.info(
+    f"📅 Top {len(top_df)} 最常見數據日期：**{mode_date}**（每隻股票獨立日期見下表） ｜ "
+    f"系統讀取時間：**{read_time_str} HKT** ｜ "
+    f"有效股票：**{valid_count} / {len(HK_POOL_EXPANDED)}** 隻 ｜ "
+    f"資料來源：Yahoo Finance (`auto_adjust={AUTO_ADJUST}`)"
+)
+
+# ================= 🚦 大市 7 分股紅綠燈 =================
+st.subheader("🚦 大市 7 分股紅綠燈（全底池市場寬度）")
+light_col1, light_col2 = st.columns([1, 2.5])
+
+with light_col1:
+    st.metric(
+        label=f"全底池 7 分股佔比 ({pool_7pt_count} / {valid_count} 隻)",
+        value=f"{pool_7pt_pct:.1f}%",
+        help="以全底池所有有效下載股票計算（不受 Top N 限制）。10 年回測黃金開倉區間為 6% ~ 40%。",
+    )
+
+with light_col2:
+    if pool_7pt_pct < MARKET_LIGHT_MIN_PCT:
+        st.error(
+            f"🔴 **紅燈：市場冰河期（{pool_7pt_pct:.1f}% < {MARKET_LIGHT_MIN_PCT:.0f}%）｜建議暫停開新倉**\n\n"
+            f"全底池僅 {pool_7pt_count} 隻股票滿 7 分，市場缺乏趨勢賺錢效應，突破極易失敗。建議保持空倉觀察，靜待佔比重上 {MARKET_LIGHT_MIN_PCT:.0f}%。"
+        )
+    elif pool_7pt_pct <= MARKET_LIGHT_MAX_PCT:
+        st.success(
+            f"🟢 **綠燈：黃金開倉區間（{MARKET_LIGHT_MIN_PCT:.0f}% ~ {MARKET_LIGHT_MAX_PCT:.0f}%）｜正常按紀律開倉**\n\n"
+            f"全底池有 {pool_7pt_count} 隻股票滿 7 分（佔 {pool_7pt_pct:.1f}%），市場寬度健康且未見極端過熱，適合執行 Stage 2 突破策略。"
+        )
+    else:
+        st.warning(
+            f"🟡 **黃燈：市場極度過熱（{pool_7pt_pct:.1f}% > {MARKET_LIGHT_MAX_PCT:.0f}%）｜防見頂・建議暫停開新倉或減注**\n\n"
+            f"全底池已有 {pool_7pt_count} 隻股票滿 7 分（佔 {pool_7pt_pct:.1f}%），處於歷史極高水位，慎防大市見頂回調及假突破接火棒。"
+        )
+
+st.divider()
+
+# 排序優先權
+status_priority = {
+    "今日首次符合": 1,
+    "持續符合": 2,
+    "強勢股（偏離買點）": 3,
+    "觀察名單": 4,
+}
+
+# Top N 所有 7 分股
+all_7pt_df = top_df[
+    top_df["狀態"].isin(["今日首次符合", "持續符合", "強勢股（偏離買點）", "觀察名單"])
+].copy()
+all_7pt_df["_sort_priority"] = all_7pt_df["狀態"].map(status_priority)
+all_7pt_df = all_7pt_df.sort_values(
+    by=["_sort_priority", "高於50天線 (%)"],
+    ascending=[True, True],
+).drop(columns=["_sort_priority"])
+
+buy_all_df = all_7pt_df[all_7pt_df["狀態"].isin(["今日首次符合", "持續符合"])].sort_values("高於50天線 (%)", ascending=True)
+buy_new_df = buy_all_df[buy_all_df["狀態"] == "今日首次符合"]
+extended_df = all_7pt_df[all_7pt_df["狀態"] == "強勢股（偏離買點）"].sort_values("連續7分有效日數", ascending=False)
+watch_df = top_df[top_df["狀態"] == "觀察名單"].sort_values("高於50天線 (%)", ascending=True)
+
+# 全底池所有 7 分股（不限 Top N）
+pool_all_7pt_df = full_df[full_df["_is_7pt"]].copy()
+pool_all_7pt_df["_sort_priority"] = pool_all_7pt_df["狀態"].map(status_priority).fillna(9)
+pool_all_7pt_df = pool_all_7pt_df.sort_values(
+    by=["_sort_priority", "成交額排名"],
+    ascending=[True, True],
+).drop(columns=["_sort_priority"])
+
+# 賣出訊號：今日剛由 6 分或以上連續兩日跌穿 6 分（Top N 及 全底池）
+below_6_top_df = top_df[top_df["_is_just_below_6_2d"]].sort_values(
+    by=["最新評分", "成交額排名"], ascending=[True, True]
+)
+below_6_pool_df = full_df[full_df["_is_just_below_6_2d"]].sort_values(
+    by=["最新評分", "成交額排名"], ascending=[True, True]
+)
+
+m1, m2, m3, m4, m5 = st.columns(5)
+m1.metric(f"Top {len(top_df)} 有效 7 分股", len(all_7pt_df))
+m2.metric("✅ 符合買入條件", len(buy_all_df), f"今日首次 +{len(buy_new_df)}" if len(buy_new_df) > 0 else None)
+m3.metric("🌐 全底池所有 7 分股", len(pool_all_7pt_df))
+m4.metric("👀 觀察名單（第1日）", len(watch_df))
+m5.metric("📉 賣出訊號（連跌2日<6分）", f"{len(below_6_top_df)} / {len(below_6_pool_df)}", help="Top N 數量 / 全底池數量")
+
+tab1, tab2, tab3, tab4 = st.tabs([
+    f"🔥 Top {len(top_df)} 7 分強勢股 ({len(all_7pt_df)})",
+    f"🌐 全底池所有 7 分股 ({len(pool_all_7pt_df)})",
+    f"👀 觀察名單 ({len(watch_df)})",
+    f"📉 賣出訊號：連跌2日低於6分 ({len(below_6_top_df)} / {len(below_6_pool_df)})",
+])
+
+display_cols = [
+    "代號", "買入備注", "狀態", "收市價", "買入價(訊號次日開市)", "現價較買入價 (%)",
+    "連續7分有效日數", "高於50天線 (%)", "30日估算均成交(億)", "個股最後數據日期"
+]
+pool_7pt_cols = [
+    "成交額排名", "代號", "買入備注", "狀態", "收市價", "買入價(訊號次日開市)", "現價較買入價 (%)",
+    "連續7分有效日數", "高於50天線 (%)", "30日估算均成交(億)", "個股最後數據日期"
+]
+watch_cols = [
+    "代號", "買入備注", "收市價", "高於50天線 (%)", "30日估算均成交(億)", "個股最後數據日期"
+]
+below_6_cols = [
+    "成交額排名", "代號", "前日評分", "昨日評分", "最新評分", "收市價", "高於50天線 (%)",
+    "30日估算均成交(億)", "個股最後數據日期"
+]
+
+with tab1:
+    st.subheader(
+        f"Top {len(top_df)} 有效 7 分股：{len(all_7pt_df)} 隻（✅ 符合買入 {len(buy_all_df)} 隻、"
+        f"🚀 強勢偏離 {len(extended_df)} 隻、👀 第1日觀察 {len(watch_df)} 隻）"
+    )
+    if all_7pt_df.empty:
+        st.warning("目前 Top N 中沒有 7 分股票。")
+    else:
+        sub_all, sub_buy, sub_new, sub_ext = st.tabs([
+            f"全部 7 分 ({len(all_7pt_df)})",
+            f"✅ 符合買入 ({len(buy_all_df)})",
+            f"🆕 今日首次 ({len(buy_new_df)})",
+            f"🚀 強勢偏離 ({len(extended_df)})",
+        ])
+        with sub_all:
+            st.dataframe(all_7pt_df[display_cols], use_container_width=True, hide_index=True)
+        with sub_buy:
+            st.dataframe(buy_all_df[display_cols], use_container_width=True, hide_index=True)
+        with sub_new:
+            st.dataframe(buy_new_df[display_cols], use_container_width=True, hide_index=True)
+        with sub_ext:
+            st.dataframe(extended_df[display_cols], use_container_width=True, hide_index=True)
+
+with tab2:
+    st.subheader(f"全底池所有 7 分股：{len(pool_all_7pt_df)} 隻（佔有效底池 {pool_7pt_pct:.1f}%）")
+    st.caption(f"列出全部 {valid_count} 隻有效股票中，最新一個交易日滿 7 分嘅所有股票（不受 Top {len(top_df)} 成交額限制，並附帶全底池成交額排名）。")
+    if pool_all_7pt_df.empty:
+        st.warning("目前全底池沒有最新滿 7 分嘅股票。")
+    else:
+        st.dataframe(pool_all_7pt_df[pool_7pt_cols], use_container_width=True, hide_index=True)
+
+with tab3:
+    st.subheader(f"觀察名單：{len(watch_df)} 隻")
+    st.caption(
+        f"說明：最新一個有效交易日首次滿 7 分。下一個有效交易日維持 7 分，並符合防高追條件"
+        f"（高於 50 天線 ≤ {max_diff_50d_pct}%），就會標註為「✅ 符合買入條件」。"
+    )
+    if watch_df.empty:
+        st.write("今日無新增第 1 日滿 7 分嘅候選股。")
+    else:
+        st.dataframe(watch_df[watch_cols], use_container_width=True, hide_index=True)
+
+with tab4:
+    st.subheader(f"賣出訊號（今日剛連跌 2 日低於 6 分）：Top {len(top_df)} 有 {len(below_6_top_df)} 隻 ｜ 全底池共 {len(below_6_pool_df)} 隻")
+    st.caption("賣出條件：前日評分 ≥ 6.0，且昨日及最新交易日剛連續兩日 < 6.0，觸發策略離場訊號。")
+    sub_b6_top, sub_b6_pool = st.tabs([
+        f"Top {len(top_df)} ({len(below_6_top_df)})",
+        f"全底池 ({len(below_6_pool_df)})",
+    ])
+    with sub_b6_top:
+        if below_6_top_df.empty:
+            st.write(f"今日 Top {len(top_df)} 中沒有觸發賣出訊號嘅股票。")
+        else:
+            st.dataframe(below_6_top_df[below_6_cols], use_container_width=True, hide_index=True)
+    with sub_b6_pool:
+        if below_6_pool_df.empty:
+            st.write("今日全底池沒有觸發賣出訊號嘅股票。")
+        else:
+            st.dataframe(below_6_pool_df[below_6_cols], use_container_width=True, hide_index=True)
+
+# 匯出完整 Top N CSV
+export_df = top_df.drop(columns=["_avg_turnover_raw", "_is_7pt", "_is_just_below_6_2d"], errors="ignore")
+st.download_button(
+    label=f"⬇️ 匯出 Top {len(top_df)} 完整結果 (CSV)",
+    data=export_df.to_csv(index=False).encode("utf-8-sig"),
+    file_name=f"hk_stage2_top{len(top_df)}_{datetime.datetime.now(HK_TZ).strftime('%Y%m%d')}.csv",
+    mime="text/csv",
+)
+
+# 異常 / 被排除股票清單
+with st.expander(f"📋 本次掃描被排除 / 下載失敗股票清單（{len(skipped_records)} 隻）"):
+    if skipped_records:
+        st.dataframe(pd.DataFrame(skipped_records), use_container_width=True, hide_index=True)
+    else:
+        st.write("名單內全部股票均成功下載並通過基本數據檢查。")
+
+# 策略規則與數據限制說明
+with st.expander("ℹ️ 策略規則、計算方式與風險提示"):
+    st.markdown(
+        f"""
+        * **策略定位**：本工具為簡化版 Stage 2 均線趨勢篩選器，僅作建立觀察名單之第一步，不包含相對強度（RS）排名、VCP 波幅收縮、放量突破、個股基本面或行業集中度控制，亦不構成投資建議。
+        * **大市 7 分股紅綠燈**：以全底池所有有效股票中「最新交易日滿 7 分」之佔比作市場寬度開關（紅燈 `< {MARKET_LIGHT_MIN_PCT:.0f}%` 冰河期停手；綠燈 `{MARKET_LIGHT_MIN_PCT:.0f}% ~ {MARKET_LIGHT_MAX_PCT:.0f}%` 正常開倉；黃燈 `> {MARKET_LIGHT_MAX_PCT:.0f}%` 過熱警戒）。
+        * **買入條件**：連續兩日滿 7 分且「高於 50 天線 ≤ {max_diff_50d_pct}%」會標記為「✅ 符合買入條件」；超出乖離上限之強勢股會標記為「🚀 強勢（乖離過高）」。
+        * **買入價計法**：自對上一次觸發賣出訊號（連續兩日 < 6 分）之後，抓取首次符合買入條件之訊號日，並以**下一個交易日之開市價**作為參考買入價（若今日才首次出現訊號則暫時留空）。
+        * **賣出條件**：評分由 ≥ 6.0 轉弱至**連續兩日低於 6.0** 即觸發離場訊號（見 Tab 4）。
+        * **股票池與成交額估算**：動態篩選僅從固定 {len(HK_POOL_EXPANDED)} 隻參考名單中挑選近 30 個有效數據日估算成交額最高之 Top {int(top_n)}，並非自動掃描全部港股或實時核對港交所最新港股通合資格名單。成交額以每日「收市價 × 成交股數」估算（先以未四捨五入原始數值排名，顯示時再取至 0.01 億），並非官方逐筆成交金額加總。
+        * **技術指標計法**：52 周高低位以最近 248 個有效數據日之「收市價」近似計算（非盤中最高／最低價）；200 天線趨勢比較最新值是否高於 22 個有效數據日前之水平。
+        * **數據來源與日期**：數據來自 Yahoo Finance（已鎖定 `auto_adjust={AUTO_ADJUST}`）。每行已獨立顯示「個股最後數據日期」，「連續 7 分有效日數」按可用有效數據列計算並受 18 個月下載長度限制。
+        """
+    )

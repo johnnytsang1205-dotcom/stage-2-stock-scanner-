@@ -14,7 +14,7 @@ HK_TZ = ZoneInfo("Asia/Hong_Kong")
 BATCH_SIZE = 80
 AUTO_ADJUST = True  # 明確鎖定價格調整方式（True = 經派息及拆股調整）
 POOL_LAST_UPDATED = "2026-11-26"
-CACHE_VERSION = "v6"  # 每次更改輸出欄位或邏輯時更新，強制 Streamlit 自動刷新快取
+CACHE_VERSION = "v7"  # 升級至 v7：加入持倉狀態機，修復買入狀態與買入價重疊問題
 
 # 大市 7 分股紅綠燈閾值（基於 10 年回測黃金區間）
 MARKET_LIGHT_MIN_PCT = 6.0
@@ -139,17 +139,6 @@ def calc_stock_metrics(
     )
 
     diff_50d_series = (c - ma50) / ma50
-
-    # 買入訊號：連續兩日滿 7 分 + 符合防高追條件（高於 50 天線 <= 上限）
-    buy_series = (
-        (score == 7.0)
-        & (score.shift(1) == 7.0)
-        & (diff_50d_series <= max_diff_50d)
-    )
-
-    # 賣出訊號：連續兩日評分低於 6 分
-    exit_series = (score < 6.0) & (score.shift(1) < 6.0)
-
     avg_turnover_raw = float((df["Close"] * df["Volume"]).tail(30).mean())
 
     latest_c = float(c.iloc[-1])
@@ -158,9 +147,6 @@ def calc_stock_metrics(
     score_today = float(score.iloc[-1])
     score_yest = float(score.iloc[-2])
     score_prev2 = float(score.iloc[-3])
-    is_buy_today = bool(buy_series.iloc[-1])
-    is_buy_yest = bool(buy_series.iloc[-2])
-    is_just_below_6_2d = bool(score_prev2 >= 6.0 and score_yest < 6.0 and score_today < 6.0)
 
     # 計算連續滿 7 分有效數據日數
     streak = 0
@@ -170,39 +156,76 @@ def calc_stock_metrics(
         else:
             break
 
-    # 計算參考買入價：
-    # 1) 未觸發賣出訊號，或今日剛觸發賣出訊號（連 2 日 < 6 分）時，
-    #    由「對上一次賣出訊號（不含今日）」之後，搵出首次符合 buy_series 嘅次日開市價
+    # ================= 持倉狀態機推演 (Position State Machine) =================
+    n = len(df)
+    is_holding = False            # 當前是否持倉中
+    current_entry_price = np.nan   # 當前持倉成本價
+    buy_signals = [False] * n     # 記錄發出買入訊號之日（當日收市確認，次日開市買入）
+    just_exited_today = False     # 今日是否剛觸發連續兩日 < 6.0 分賣出
+    exit_entry_price = np.nan     # 觸發賣出時對應之開倉成本價
+
+    for i in range(1, n):
+        s_curr = score.iloc[i]
+        s_prev = score.iloc[i - 1]
+        diff_curr = diff_50d_series.iloc[i]
+
+        if is_holding:
+            # 賣出條件：連續兩日評分低於 6.0 分 -> 平倉離場
+            if s_curr < 6.0 and s_prev < 6.0:
+                is_holding = False
+                if i == n - 1:
+                    just_exited_today = True
+                    exit_entry_price = current_entry_price
+                current_entry_price = np.nan
+        else:
+            # 買入條件：只有喺「未持倉」狀態下，連續兩日 7 分 且 高於 50 天線 <= 上限
+            if s_curr == 7.0 and s_prev == 7.0 and diff_curr <= max_diff_50d:
+                is_holding = True
+                buy_signals[i] = True
+                # 次日開市價作為實際買入價（若當日為最後一日，聽日未開市則為 NaN）
+                if i + 1 < n:
+                    current_entry_price = float(df["Open"].iloc[i + 1])
+                else:
+                    current_entry_price = np.nan
+
+    is_bought_today = buy_signals[-1]
+
+    # ================= 決定狀態、備注及顯示買入價 =================
     entry_price = np.nan
     entry_diff_pct = np.nan
-    if (not bool(exit_series.iloc[-1])) or is_just_below_6_2d:
-        prev_exit_positions = np.flatnonzero(exit_series.iloc[:-1].values)
-        search_start = int(prev_exit_positions[-1]) + 1 if len(prev_exit_positions) > 0 else 0
-        buy_positions = np.flatnonzero(buy_series.iloc[search_start:].values)
-        if len(buy_positions) > 0:
-            first_sig_idx = search_start + int(buy_positions[0])
-            # 確保「之後一日」已經存在（若今日先首次符合，聽日未開市則留空）
-            if first_sig_idx + 1 < len(df):
-                entry_price = float(df["Open"].iloc[first_sig_idx + 1])
-                if entry_price > 0:
-                    entry_diff_pct = ((latest_c - entry_price) / entry_price) * 100.0
 
-    # 判斷「狀態」與「買入備注」
     if score_today == 7.0:
-        if is_buy_today:
-            status = "持續符合" if is_buy_yest else "今日首次符合"
+        if is_bought_today:
+            # 今日收市首次觸發買入訊號，次日開市才正式開倉
+            status = "今日首次符合"
             buy_note = "✅ 符合買入條件"
+            entry_price = np.nan
+            entry_diff_pct = np.nan
+        elif is_holding:
+            # 之前已買入並持續持倉中
+            status = "持續符合"
+            buy_note = "✅ 符合買入條件"
+            entry_price = current_entry_price
+            if pd.notna(entry_price) and entry_price > 0:
+                entry_diff_pct = ((latest_c - entry_price) / entry_price) * 100.0
         elif score_yest < 7.0:
             # 第 1 日滿 7 分
             status = "觀察名單"
             buy_note = "👀 觀察（乖離過高）" if diff_50d > max_diff_50d else "👀 觀察（價位合適）"
         else:
-            # 連續 >= 2 日滿 7 分，但超出 50 天線乖離上限
+            # 連續 >= 2 日滿 7 分，但超出 50 天線乖離上限（未進場）
             status = "強勢股（偏離買點）"
             buy_note = "🚀 強勢（乖離過高）"
     else:
-        status = "未符合"
-        buy_note = "—"
+        if just_exited_today and pd.notna(exit_entry_price):
+            status = "觸發賣出"
+            buy_note = "📉 賣出（連跌2日<6分）"
+            entry_price = exit_entry_price
+            if entry_price > 0:
+                entry_diff_pct = ((latest_c - entry_price) / entry_price) * 100.0
+        else:
+            status = "未符合"
+            buy_note = "—"
 
     return {
         "代號": ticker,
@@ -220,7 +243,7 @@ def calc_stock_metrics(
         "個股最後數據日期": pd.to_datetime(df.index[-1]).strftime("%Y-%m-%d"),
         "_avg_turnover_raw": avg_turnover_raw,
         "_is_7pt": bool(score_today == 7.0),
-        "_is_just_below_6_2d": is_just_below_6_2d,
+        "_is_just_below_6_2d": just_exited_today,
     }, None
 
 
@@ -327,8 +350,8 @@ with st.sidebar:
 st.title("🇭🇰 港股精選 Top 100・7 分 Stage 2 每日選股器")
 st.caption(
     f"底池：固定 {len(HK_POOL_EXPANDED)} 隻參考名單（更新於 {POOL_LAST_UPDATED}）動態篩近 30 日估算成交前 {int(top_n)} 名 ｜ "
-    f"買入條件：連續兩日滿 7 分 + 高於 50 天線 ≤ {max_diff_50d_pct}% ｜ "
-    f"賣出條件：連續兩日評分低於 6 分"
+    f"買入條件：未持倉下連續兩日滿 7 分 + 高於 50 天線 ≤ {max_diff_50d_pct}% ｜ "
+    f"賣出條件：持倉下連續兩日評分低於 6 分"
 )
 
 (
@@ -561,9 +584,9 @@ with st.expander("ℹ️ 策略規則、計算方式與風險提示"):
         f"""
 - **策略定位**：本工具為簡化版 Stage 2 均線趨勢篩選器，僅作建立觀察名單之第一步，不包含相對強度（RS）排名、VCP 波幅收縮、放量突破、個股基本面或行業集中度控制，亦不構成投資建議。
 - **大市 7 分股紅綠燈**：以全底池所有有效股票中「最新交易日滿 7 分」之佔比作市場寬度開關（紅燈 `< {MARKET_LIGHT_MIN_PCT:.0f}%` 冰河期停手；綠燈 `{MARKET_LIGHT_MIN_PCT:.0f}% ~ {MARKET_LIGHT_MAX_PCT:.0f}%` 正常開倉；黃燈 `> {MARKET_LIGHT_MAX_PCT:.0f}%` 過熱警戒）。
-- **買入條件**：連續兩日滿 7 分且「高於 50 天線 ≤ {max_diff_50d_pct}%」會標記為「✅ 符合買入條件」；超出乖離上限之強勢股會標記為「🚀 強勢（乖離過高）」。
-- **買入價計法**：自對上一次觸發賣出訊號（連續兩日 < 6 分）之後，抓取首次符合買入條件之訊號日，並以**下一個交易日之開市價**作為參考買入價（若今日才首次出現訊號則暫時留空）。
-- **賣出條件**：評分由 ≥ 6.0 轉弱至**連續兩日低於 6.0** 即觸發離場訊號（見 Tab 4，僅列出該段趨勢中曾實際觸發買入條件之股票），並以最新收市價作參考賣出價計算與當時買入價之升跌幅。
+- **買入條件**：處於未持倉狀態下，連續兩日滿 7 分且「高於 50 天線 ≤ {max_diff_50d_pct}%」會標記為「✅ 符合買入條件」；超出乖離上限之強勢股會標記為「🚀 強勢（乖離過高）」。
+- **買入價計法**：當日剛觸發買入訊號（「今日首次符合」）因次日開市才正式開倉，當日買入價暫時留空；持倉期間則鎖定開倉次日開市價為持倉成本。
+- **賣出條件**：持倉期間評分若**連續兩日低於 6.0** 即觸發離場訊號（見 Tab 4，僅列出該段趨勢中曾實際觸發買入條件之股票），並以最新收市價作參考賣出價計算與當時買入價之升跌幅。
 - **股票池與成交額估算**：動態篩選僅從固定 {len(HK_POOL_EXPANDED)} 隻參考名單中挑選近 30 個有效數據日估算成交額最高之 Top {int(top_n)}，並非自動掃描全部港股或實時核對港交所最新港股通合資格名單。成交額以每日「收市價 × 成交股數」估算（先以未四捨五入原始數值排名，顯示時再取至 0.01 億），並非官方逐筆成交金額加總。
 - **技術指標計法**：52 周高低位以最近 248 個有效數據日之「收市價」近似計算（非盤中最高／最低價）；200 天線趨勢比較最新值是否高於 22 個有效數據日前之水平。
 - **數據來源與日期**：數據來自 Yahoo Finance（已鎖定 `auto_adjust={AUTO_ADJUST}`）。每行已獨立顯示「個股最後數據日期」，「連續 7 分有效日數」按可用有效數據列計算並受 2 年下載長度限制。

@@ -14,7 +14,7 @@ HK_TZ = ZoneInfo("Asia/Hong_Kong")
 BATCH_SIZE = 80
 AUTO_ADJUST = True  # 鎖定經派息及拆股調整價格
 POOL_LAST_UPDATED = "2026-11-26"
-CACHE_VERSION = "v9"  # v9：2800>MA200 大市開關 + 40日觀察確認 + -12%硬性止蝕
+CACHE_VERSION = "v10"  # v10：為「冇持倉但連2日7分」股票補齊買入日期、買入價及現價差 (%)
 
 # 固定參考股票名單（359 隻）
 HK_POOL_EXPANDED = list(dict.fromkeys([
@@ -292,6 +292,7 @@ def calc_stock_metrics(
         watch_start_date = "待明日開市"
         watch_days_elapsed = 0
         watch_days_left = delay_days
+        disp_entry_date = "待明日開市"
     elif state == "WATCHING":
         status = "⏳ 40日觀察中"
         watch_start_date = v_date.strftime("%Y-%m-%d") if v_date is not None else "—"
@@ -301,6 +302,10 @@ def calc_stock_metrics(
         if pd.notna(v_price) and v_price > 0:
             watch_return_pct = ((latest_c - v_price) / v_price) * 100.0
         note = f"⏳ 已觀察 {watch_days_elapsed}/{delay_days} 日（{'有升幅✅' if (pd.notna(watch_return_pct) and watch_return_pct > 0) else '暫未升⏳'}）"
+        # 同步填入參考買入日期／股價／現價差
+        disp_entry_date = watch_start_date
+        disp_entry_price = watch_init_price
+        disp_entry_diff_pct = watch_return_pct
     elif score_today == 7.0:
         status = "👀 7分未符合開倉"
         if not bool(ma200_ok_arr[-1]):
@@ -309,9 +314,23 @@ def calc_stock_metrics(
             note = "🚀 乖離過高（未開倉）"
         else:
             note = "👀 第1日滿7分 / 今浪已跳過"
+
+        # 冇持倉但連 2 日滿 7 分：回溯第 2 日滿 7 分之次日開市日期與股價
+        if streak >= 2:
+            idx_2nd = n - streak + 1
+            if idx_2nd >= n - 1:
+                disp_entry_date = "待明日開市"
+            else:
+                ref_px = float(opens_arr[idx_2nd + 1])
+                disp_entry_date = dates_idx[idx_2nd + 1].strftime("%Y-%m-%d")
+                disp_entry_price = ref_px
+                if ref_px > 0:
+                    disp_entry_diff_pct = ((latest_c - ref_px) / ref_px) * 100.0
     else:
         status = "未符合"
         note = "—"
+
+    is_not_holding_2d7 = (state != "HOLDING") and (not confirmed_buy_today) and (streak >= 2)
 
     return {
         "代號": ticker,
@@ -337,6 +356,7 @@ def calc_stock_metrics(
         "_avg_turnover_raw": avg_turnover_raw,
         "_is_7pt": bool(score_today == 7.0),
         "_is_exited_today": exited_today,
+        "_is_not_holding_2d7": is_not_holding_2d7,
     }, None
 
 
@@ -572,6 +592,9 @@ watching_df = view_df[view_df["狀態"] == "⏳ 40日觀察中"].sort_values(
 new_watch_df = view_df[view_df["狀態"] == "🆕 今日初訊號"].sort_values("高於50天線 (%)", ascending=True)
 exit_df = view_df[view_df["_is_exited_today"]].sort_values("現價較買入價 (%)", ascending=True)
 all_7pt_df = view_df[view_df["_is_7pt"]].sort_values("成交額排名", ascending=True)
+not_holding_2d7_df = view_df[view_df["_is_not_holding_2d7"]].sort_values(
+    by=["連續7分日數", "成交額排名"], ascending=[False, True]
+)
 
 # 頂部指標卡
 m1, m2, m3, m4, m5 = st.columns(5)
@@ -601,6 +624,10 @@ watch_cols = [
 exit_cols = [
     "成交額排名", "代號", "備注", "昨日評分", "最新評分",
     "買入日期", "買入價", "收市價", "現價較買入價 (%)", "最後數據日期"
+]
+all7_cols = [
+    "成交額排名", "代號", "狀態", "備注", "買入日期", "買入價", "收市價",
+    "現價較買入價 (%)", "連續7分日數", "高於50天線 (%)", "30日估算均成交(億)", "最後數據日期"
 ]
 
 with tab1:
@@ -650,22 +677,33 @@ with tab3:
         st.dataframe(exit_df[exit_cols], use_container_width=True, hide_index=True)
 
 with tab4:
-    st.subheader(f"最新滿 7 分股票總覽：{len(all_7pt_df)} 隻")
-    if all_7pt_df.empty:
-        st.write("目前沒有最新滿 7 分股票。")
-    else:
-        st.dataframe(
-            all_7pt_df[["成交額排名", "代號", "狀態", "備注", "收市價", "連續7分日數", "高於50天線 (%)", "30日估算均成交(億)", "最後數據日期"]],
-            use_container_width=True,
-            hide_index=True,
-        )
+    sub_all7, sub_nh2d = st.tabs([
+        f"🌐 全部最新 7 分股 ({len(all_7pt_df)})",
+        f"👀 冇持倉・連 2 日 7 分 ({len(not_holding_2d7_df)})",
+    ])
+    with sub_all7:
+        st.caption("「買入日期／買入價」：持倉股顯示實際開倉價；冇持倉但連 2 日 7 分之股票顯示第 2 日滿 7 分之次日開市參考價。")
+        if all_7pt_df.empty:
+            st.write("目前沒有最新滿 7 分股票。")
+        else:
+            st.dataframe(all_7pt_df[all7_cols], use_container_width=True, hide_index=True)
+
+    with sub_nh2d:
+        st.caption("列出所有目前「冇持倉」但已連續 ≥ 2 日滿 7 分之股票，並附帶第 2 日滿 7 分次日開市參考買入價及現價差 (%)。")
+        if not_holding_2d7_df.empty:
+            st.write("目前沒有冇持倉且連 2 日滿 7 分嘅股票。")
+        else:
+            st.dataframe(not_holding_2d7_df[all7_cols], use_container_width=True, hide_index=True)
 
 # 匯出 CSV
-export_df = view_df.drop(columns=["_avg_turnover_raw", "_is_7pt", "_is_exited_today"], errors="ignore")
+export_df = view_df.drop(
+    columns=["_avg_turnover_raw", "_is_7pt", "_is_exited_today", "_is_not_holding_2d7"],
+    errors="ignore",
+)
 st.download_button(
-    label=f"⬇️ 匯出完整掃描結果 (CSV)",
+    label="⬇️ 匯出完整掃描結果 (CSV)",
     data=export_df.to_csv(index=False).encode("utf-8-sig"),
-    file_name=f"hk_stage2_v9_{datetime.datetime.now(HK_TZ).strftime('%Y%m%d')}.csv",
+    file_name=f"hk_stage2_v10_{datetime.datetime.now(HK_TZ).strftime('%Y%m%d')}.csv",
     mime="text/csv",
 )
 

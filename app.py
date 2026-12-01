@@ -524,4 +524,161 @@ m4.metric("🚀 強勢偏離（未開倉）", len(extended_df))
 m5.metric("📉 賣出訊號（連跌2日<6分）", f"{len(exit_top_df)} / {len(exit_pool_df)}", help="Top N 數量 / 全底池數量")
 
 # 主分頁
-tab1, tab2, tab3, tab4 =
+tab1, tab2, tab3, tab4 = st.tabs([
+    f"🔥 Top {len(top_df)} 買入與持倉 ({len(buy_new_df)} 新買 / {len(holding_df)} 持倉)",
+    f"🌐 全底池所有 7 分股 ({len(pool_all_7pt_df)})",
+    f"👀 觀察名單 ({len(watch_df)})",
+    f"📉 賣出訊號：連跌2日低於6分 ({len(exit_top_df)} / {len(exit_pool_df)})",
+])
+
+buy_new_cols = [
+    "代號", "狀態", "最新評分", "買入備注", "收市價", "高於50天線 (%)",
+    "連續7分有效日數", "30日估算均成交(億)", "個股最後數據日期"
+]
+holding_cols = [
+    "代號", "狀態", "最新評分", "買入日期", "買入價(訊號次日開市)", "收市價",
+    "現價較買入價 (%)", "已持股日數", "連續7分有效日數", "高於50天線 (%)", "30日估算均成交(億)", "個股最後數據日期"
+]
+ext_cols = [
+    "代號", "狀態", "最新評分", "買入備注", "買入日期", "買入價(訊號次日開市)", "收市價",
+    "現價較買入價 (%)", "連續7分有效日數", "高於50天線 (%)", "30日估算均成交(億)", "個股最後數據日期"
+]
+display_7pt_cols = [
+    "代號", "狀態", "最新評分", "買入備注", "收市價", "買入日期", "買入價(訊號次日開市)", "現價較買入價 (%)",
+    "已持股日數", "連續7分有效日數", "高於50天線 (%)", "30日估算均成交(億)", "個股最後數據日期"
+]
+pool_7pt_cols = [
+    "成交額排名", "代號", "狀態", "最新評分", "買入備注", "收市價", "買入日期", "買入價(訊號次日開市)", "現價較買入價 (%)",
+    "已持股日數", "連續7分有效日數", "高於50天線 (%)", "30日估算均成交(億)", "個股最後數據日期"
+]
+watch_cols = [
+    "代號", "最新評分", "買入備注", "收市價", "高於50天線 (%)", "30日估算均成交(億)", "個股最後數據日期"
+]
+exit_cols = [
+    "成交額排名", "代號", "前日評分", "昨日評分", "最新評分",
+    "買入日期", "買入價(訊號次日開市)", "收市價", "現價較買入價 (%)", "已持股日數",
+    "高於50天線 (%)", "30日估算均成交(億)", "個股最後數據日期"
+]
+exit_rename = {
+    "買入價(訊號次日開市)": "當時買入價",
+    "收市價": "參考賣出價(收市)",
+    "現價較買入價 (%)": "賣出較買入價 (%)",
+}
+
+with tab1:
+    st.subheader(
+        f"Top {len(top_df)} 策略狀態：🆕 今日首次買入 {len(buy_new_df)} 隻 ｜ "
+        f"📦 持倉中 {len(holding_df)} 隻 ｜ 🚀 強勢偏離 {len(extended_df)} 隻 ｜ "
+        f"最新滿 7 分共 {len(all_7pt_df)} 隻"
+    )
+    sub_new, sub_hold, sub_ext, sub_all7 = st.tabs([
+        f"🆕 今日首次買入 ({len(buy_new_df)})",
+        f"📦 持倉中 ({len(holding_df)})",
+        f"🚀 強勢偏離 ({len(extended_df)})",
+        f"全部 7 分 ({len(all_7pt_df)})",
+    ])
+    with sub_new:
+        st.caption("條件：原本「冇持倉」，今日剛滿連續 2 日 7 分且乖離合格。今日收市確認訊號，待明日開市買入。")
+        if buy_new_df.empty:
+            st.write("今日 Top N 沒有新觸發嘅買入訊號。")
+        else:
+            st.dataframe(buy_new_df[buy_new_cols], use_container_width=True, hide_index=True)
+
+    with sub_hold:
+        st.caption("條件：之前已開倉且尚未觸發連續 2 日 < 6 分賣出（包含目前評分暫回落至 6.0 / 6.5 分之持倉股，期間不會重複買入）。")
+        if holding_df.empty:
+            st.write("目前 Top N 沒有持倉中嘅股票。")
+        else:
+            st.dataframe(holding_df[holding_cols], use_container_width=True, hide_index=True)
+
+    with sub_ext:
+        st.caption(f"條件：目前「冇持倉」，連續 ≥ 2 日滿 7 分，但高於 50 天線超過 {max_diff_50d_pct}% 上限而未開倉（已附上第 2 日滿 7 分次日開市參考價對比）。")
+        if extended_df.empty:
+            st.write("目前 Top N 沒有強勢偏離（未開倉）股票。")
+        else:
+            st.dataframe(extended_df[ext_cols], use_container_width=True, hide_index=True)
+
+    with sub_all7:
+        if all_7pt_df.empty:
+            st.warning("目前 Top N 中沒有 7 分股票。")
+        else:
+            st.dataframe(all_7pt_df[display_7pt_cols], use_container_width=True, hide_index=True)
+
+with tab2:
+    st.subheader(f"全底池所有 7 分股：{len(pool_all_7pt_df)} 隻（佔有效底池 {pool_7pt_pct:.1f}%）")
+    st.caption(f"列出全部 {valid_count} 隻有效股票中，最新一個交易日滿 7 分嘅所有股票（不受 Top {len(top_df)} 成交額限制，並附帶全底池成交額排名）。")
+    if pool_all_7pt_df.empty:
+        st.warning("目前全底池沒有最新滿 7 分嘅股票。")
+    else:
+        st.dataframe(pool_all_7pt_df[pool_7pt_cols], use_container_width=True, hide_index=True)
+
+with tab3:
+    st.subheader(f"觀察名單：{len(watch_df)} 隻")
+    st.caption(
+        f"說明：目前「冇持倉」，且最新一個有效交易日第 1 日滿 7 分。下一個有效交易日維持 7 分並符合防高追條件"
+        f"（高於 50 天線 ≤ {max_diff_50d_pct}%），就會進入「🆕 今日首次買入」。"
+    )
+    if watch_df.empty:
+        st.write("今日無新增第 1 日滿 7 分嘅候選股。")
+    else:
+        st.dataframe(watch_df[watch_cols], use_container_width=True, hide_index=True)
+
+with tab4:
+    st.subheader(f"賣出訊號（今日剛連跌 2 日低於 6 分）：Top {len(top_df)} 有 {len(exit_top_df)} 隻 ｜ 全底池共 {len(exit_pool_df)} 隻")
+    st.caption(
+        "賣出條件：原本處於「📦 持倉中」，且昨日及最新交易日剛連續兩日評分 < 6.0 分即平倉離場。"
+        "平倉後狀態重置為「冇持倉」，之後再出現連 2 日 7 分先會重新開倉。"
+    )
+    sub_b6_top, sub_b6_pool = st.tabs([
+        f"Top {len(top_df)} ({len(exit_top_df)})",
+        f"全底池 ({len(exit_pool_df)})",
+    ])
+    with sub_b6_top:
+        if exit_top_df.empty:
+            st.write(f"今日 Top {len(top_df)} 中沒有觸發賣出訊號嘅股票。")
+        else:
+            st.dataframe(
+                exit_top_df[exit_cols].rename(columns=exit_rename),
+                use_container_width=True,
+                hide_index=True,
+            )
+    with sub_b6_pool:
+        if exit_pool_df.empty:
+            st.write("今日全底池沒有觸發賣出訊號嘅股票。")
+        else:
+            st.dataframe(
+                exit_pool_df[exit_cols].rename(columns=exit_rename),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+# 匯出完整 Top N CSV
+export_df = top_df.drop(columns=["_avg_turnover_raw", "_is_7pt", "_is_exited_today"], errors="ignore")
+st.download_button(
+    label=f"⬇️ 匯出 Top {len(top_df)} 完整結果 (CSV)",
+    data=export_df.to_csv(index=False).encode("utf-8-sig"),
+    file_name=f"hk_stage2_top{len(top_df)}_{datetime.datetime.now(HK_TZ).strftime('%Y%m%d')}.csv",
+    mime="text/csv",
+)
+
+# 異常 / 被排除股票清單
+with st.expander(f"📋 本次掃描被排除 / 下載失敗股票清單（{len(skipped_records)} 隻）"):
+    if skipped_records:
+        st.dataframe(pd.DataFrame(skipped_records), use_container_width=True, hide_index=True)
+    else:
+        st.write("名單內全部股票均成功下載並通過基本數據檢查。")
+
+# 策略規則與數據限制說明
+with st.expander("ℹ️ 策略規則、計算方式與風險提示"):
+    st.markdown(
+        f"""
+- **策略定位**：本工具為簡化版 Stage 2 均線趨勢篩選器，僅作建立觀察名單之第一步，不包含相對強度（RS）排名、VCP 波幅收縮、放量突破、個股基本面或行業集中度控制，亦不構成投資建議。
+- **大市指標**：以 `2800.HK`（盈富基金）收市價與 200 天線位置作大市趨勢紅綠燈參考（綠燈：企穩 200 天線以上；紅燈：跌穿 200 天線），僅供參考，不鎖倉。
+- **買入條件（開倉）**：必須處於「冇持倉」狀態，連續兩日滿 7 分且「高於 50 天線 ≤ {max_diff_50d_pct}%」才會觸發「🆕 今日首次買入」，並以**訊號次日開市價**作為買入價（當日收市先出訊號則顯示「待明日開市」）。
+- **持倉管理**：一旦開倉即進入「📦 持倉中」，鎖定開倉日期與買入價並計算已持股日數。未平倉前即使評分回落再重上 7 分，均不會重複觸發新買入。
+- **賣出條件（平倉）**：持倉期間若**連續兩日評分低於 6.0** 即觸發「📉 觸發賣出」（見 Tab 4），並以最新收市價作參考賣出價計算升跌幅；平倉後次日起恢復「冇持倉」狀態。
+- **股票池與成交額估算**：動態篩選僅從固定 {len(HK_POOL_EXPANDED)} 隻參考名單中挑選近 30 個有效數據日估算成交額最高之 Top {int(top_n)}，並非自動掃描全部港股或實時核對港交所最新港股通合資格名單。成交額以每日「收市價 × 成交股數」估算（先以未四捨五入原始數值排名，顯示時再取至 0.01 億），並非官方逐筆成交金額加總。
+- **技術指標計法**：52 周高低位以最近 248 個有效數據日之「收市價」近似計算（非盤中最高／最低價）；200 天線趨勢比較最新值是否高於 22 個有效數據日前之水平。
+- **數據來源與日期**：數據來自 Yahoo Finance（已鎖定 `auto_adjust={AUTO_ADJUST}`）。每行已獨立顯示「個股最後數據日期」，「連續 7 分有效日數」按可用有效數據列計算並受 2 年下載長度限制。
+        """
+    )
